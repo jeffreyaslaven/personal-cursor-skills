@@ -37,6 +37,9 @@ Run `git status`, `git diff`, and `git diff --staged`, and read any new untracke
 
 ### Does each security fix hold?
 - Try to bypass it: URL or double encoding, unicode normalization, mixed case, null bytes, `..` surviving normalization, symlinks, absolute paths, type confusion (a list or dict where a string is expected), and other methods or routes that reach the same sink.
+- **Half fixes:** compare the diff with the finding's links in the findings file. Every line that let the attack through should change; name any that didn't (the allowlist fixed but redirects still followed; the path check fixed but the test loosened).
+- A new or changed `startswith`/`endswith` security check has its separator: a trailing `/` or `os.sep` for paths, a leading `.` or an exact match for hosts.
+- The new check agrees with the app's existing rule for the same data (owner or shared, say), not stricter or looser by accident.
 - Is it fixed at the sink with a safe API, or patched at one entry point with a denylist?
 - Does it fail closed?
 - Are the finding's variants fixed, or still listed as open?

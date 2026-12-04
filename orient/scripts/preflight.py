@@ -432,6 +432,11 @@ class PyScanner(ast.NodeVisitor):
         self.units = [Unit("<module>", 1)]
         self.stack = [self.units[0]]
         self.routers: dict[str, str] = {}
+        self.router_deps: dict[str, list[str]] = {}       # APIRouter(dependencies=[Depends(x)])
+        self.annotated: dict[str, list[str]] = {}         # CurrentUser = Annotated[User, Depends(x)]
+        self.route_meta: list[tuple[int, str, list[str]]] = []  # (index in map["routes"], router var, annotation names)
+        self.includes: list[tuple[str, str, list[str]]] = []    # include_router(target, prefix, Depends)
+        self.rel_aliases: dict[str, str] = {}             # from .routers import admin -> "routers.admin"
         self.map = defaultdict(list)
         self.lookups: list[tuple[int, str]] = []
         self.identifiers: list[tuple[int, str]] = []
@@ -583,6 +588,11 @@ class PyScanner(ast.NodeVisitor):
                 for sub in ast.walk(target):
                     if isinstance(sub, ast.Name):
                         unit.taint[sub.id] = label
+        if isinstance(node.value, ast.Subscript) and "Annotated" in ast.unparse(node.value)[:60] \
+                and (found := self.depends_in(node.value)):
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    self.annotated[t.id] = found
         if isinstance(node.value, ast.Call):
             ctor = self.resolve(node.value.func) or ""
             tail = ctor.rsplit(".", 1)[-1]
@@ -590,8 +600,10 @@ class PyScanner(ast.NodeVisitor):
                 names = [t.id for t in node.targets if isinstance(t, ast.Name)]
                 prefix = next((k.value.value for k in node.value.keywords
                                if k.arg in ("prefix", "url_prefix") and isinstance(k.value, ast.Constant)), "")
+                deps = [d for k in node.value.keywords if k.arg == "dependencies" for d in self.depends_in(k.value)]
                 for n in names:
                     self.routers[n] = prefix or ""
+                    self.router_deps[n] = deps
                 label = f"{', '.join(names) or '?'} = {tail}()" + (f" prefix {prefix}" if prefix else "")
                 self.map["entry"].append((node.lineno, label))
         self.generic_visit(node)
@@ -656,7 +668,8 @@ class PyScanner(ast.NodeVisitor):
                     if kw.arg == "dependencies":
                         guards += self.depends_in(kw.value)
                 path = self.routers.get(owner, "") + call.args[0].value
-                routes.append(f"{'/'.join(methods) or 'GET'} {path}")
+                routes.append((f"{'/'.join(methods) or 'GET'} {path}", owner))
+                guards += [f"{g} (router)" for g in self.router_deps.get(owner, [])]
             elif attr in ("middleware", "before_request", "after_request", "exception_handler", "errorhandler"):
                 self.map["entry"].append((node.lineno, f"@{dname or attr} -> {node.name}()"))
             elif attr in ("command", "callback", "group") and dname:
@@ -676,8 +689,10 @@ class PyScanner(ast.NodeVisitor):
         for item in list(args.defaults) + [d for d in args.kw_defaults if d] + \
                 [a.annotation for a in args.args + args.kwonlyargs if a.annotation is not None]:
             guards += self.depends_in(item)
-        for route in routes:
+        ann_names = [a.annotation.id for a in args.args + args.kwonlyargs if isinstance(a.annotation, ast.Name)]
+        for route, owner in routes:
             guard = f"[{', '.join(dict.fromkeys(guards))}]" if guards else "[no auth dependency]"
+            self.route_meta.append((len(self.map["routes"]), owner, ann_names))
             self.map["routes"].append((node.lineno, f"{route}  ->  {node.name}()  {guard}"))
         if is_test_file and node.name.startswith("test"):
             self.map["tests"].append((node.lineno, node.name))
@@ -704,8 +719,16 @@ class PyScanner(ast.NodeVisitor):
             self.map["routes"].append((node.lineno, f"{tail} {node.args[0].value}"))
         elif tail == "add_middleware" and node.args:
             self.map["entry"].append((node.lineno, f"middleware {self.resolve(node.args[0]) or '?'}"))
-        elif tail == "include_router" and node.args:
-            self.map["entry"].append((node.lineno, f"include_router({self.resolve(node.args[0]) or '?'})"))
+        elif tail in ("include_router", "register_blueprint") and node.args:
+            target = self.resolve(node.args[0]) or "?"
+            first, _, rest = target.partition(".")
+            target = self.rel_aliases.get(first, first) + (f".{rest}" if rest else "")
+            prefix = next((k.value.value for k in node.keywords if k.arg in ("prefix", "url_prefix")
+                           and isinstance(k.value, ast.Constant) and isinstance(k.value.value, str)), "")
+            deps = [d for k in node.keywords if k.arg == "dependencies" for d in self.depends_in(k.value)]
+            self.includes.append((target, prefix, deps))
+            extra = (f" prefix {prefix}" if prefix else "") + (f" auth {', '.join(deps)}" if deps else "")
+            self.map["entry"].append((node.lineno, f"{tail}({target}){extra}"))
         elif name in ("pytest.skip", "pytest.xfail") and len(self.stack) > 1:
             self.map["skips"].append((node.lineno, f"{tail}() in {self.stack[-1].name}"))
 
@@ -742,6 +765,11 @@ class Scan:
         self.readme: list[tuple[str, str]] = []
         self.runs: list[tuple[int, int, str, str, str]] = []      # (source order, seq, where, command, note)
         self.file_info: dict[str, dict] = {}                     # rel -> lines, docstring, defs, imports
+        self.route_meta: list[tuple[str, int, str, list[str]]] = []  # (rel, index in map["routes"], router, annots)
+        self.includes: list[tuple[str, str, str, list[str]]] = []    # (rel, target, prefix, Depends)
+        self.annotated: dict[str, list[str]] = {}
+        self.router_vars: dict[str, set[str]] = {}
+        self.mounts_applied = False
         self.deps: dict[str, dict] = {}                          # norm -> info
         self.locked: dict[str, str] = {}
         self.dep_files: list[str] = []
@@ -986,6 +1014,8 @@ class Scan:
             self.dep_files.append(rel)
             self.setup_py_deps(rel, tree)
         scanner = PyScanner(rel, build_aliases(tree))
+        scanner.rel_aliases = {a.asname or a.name: f"{n.module or ''}.{a.name}".lstrip(".")
+                               for n in tree.body if isinstance(n, ast.ImportFrom) and n.level for a in n.names}
         try:
             scanner.visit(tree)
         except RecursionError:
@@ -1007,8 +1037,13 @@ class Scan:
         if parent not in self.init_dirs:
             risky = any(c[0] in ("NET", "SOCK", "PROC", "DYN", "ENV") for u in scanner.units for c in u.calls)
             self.py_shadow.append((rel, stem, parent, risky))
+        base = len(self.map["routes"])
         for key, entries in scanner.map.items():
             self.map[key].extend((f"{rel}:{line}", label) for line, label in entries)
+        self.route_meta.extend((rel, base + i, owner, anns) for i, owner, anns in scanner.route_meta)
+        self.includes.extend((rel,) + inc for inc in scanner.includes)
+        self.annotated.update(scanner.annotated)
+        self.router_vars[rel] = set(scanner.routers)
         if scanner.identifiers:
             line, ident = scanner.identifiers[0]
             self.add("REVIEW", "reading code", f"{rel}:{line}", f"identifier {ident!r} uses Cyrillic or Greek "
@@ -1966,7 +2001,33 @@ class Scan:
         text = ", ".join(ordered[:cap]) + (f", +{len(ordered) - cap} more" if len(ordered) > cap else "")
         return clean(text, 110)
 
+    def apply_router_mounts(self) -> None:
+        """Add include_router prefixes and auth, and Annotated[..., Depends()] aliases, to each route."""
+        if self.mounts_applied:
+            return
+        self.mounts_applied = True
+        mounts: dict[tuple[str, str], list[tuple[str, list[str]]]] = defaultdict(list)
+        for inc_rel, target, prefix, deps in self.includes:
+            parts = target.split(".")
+            stem = parts[-2] if len(parts) >= 2 else Path(inc_rel).stem
+            for rel, names in self.router_vars.items():
+                if Path(rel).stem == stem and parts[-1] in names:
+                    mounts[(rel, parts[-1])].append((prefix, deps))
+        for rel, idx, owner, anns in self.route_meta:
+            where, label = self.map["routes"][idx]
+            route, _, rest = label.partition("  ->  ")
+            handler, _, guard = rest.rpartition("  ")
+            guards = [] if "no auth dependency" in guard else guard.strip("[]").split(", ")
+            guards += [d for a in anns for d in self.annotated.get(a, [])]
+            mount_list = mounts.get((rel, owner)) or [("", [])]
+            prefix, deps = mount_list[0]
+            guards += [f"{d} (include_router)" for d in deps]
+            method, _, path = route.partition(" ")
+            new_guard = f"[{', '.join(dict.fromkeys(guards))}]" if guards else "[no auth dependency]"
+            self.map["routes"][idx] = (where, f"{method} {prefix}{path}  ->  {handler}  {new_guard}")
+
     def render_map(self) -> None:
+        self.apply_router_mounts()
         print("\n== MAP: where to find things ==")
         self.render_tree()
         sections = [("Entry points", "entry", MAP_CAP), ("Routes (method path -> handler [auth])", "routes", ROUTE_CAP),

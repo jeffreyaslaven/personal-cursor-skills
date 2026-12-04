@@ -29,7 +29,7 @@ In two or three short lines: current behavior, expected behavior, and the root c
 
 ## 2. Write the tests
 
-- **Exploit regression test (vulnerabilities).** Send the malicious input through the interface an attacker would actually reach (the route, CLI, or public function) and assert the safe outcome: rejected, escaped, no extra rows, no file read outside the allowed directory. Use a realistic payload, plus one cheap bypass variant (encoded, different case, alternate path).
+- **Exploit regression test (vulnerabilities).** Send the malicious input through the interface an attacker would actually reach (the route, CLI, or public function) and assert the safe outcome: rejected, escaped, no extra rows, no file read outside the allowed directory. Use a realistic payload, plus one cheap bypass variant (encoded, different case, alternate path). If the finding links more than one way in (a lookalike host and a redirect), write one exploit test for each: a fix that passes only one of them is a half fix.
 - **Legitimate-use test (vulnerabilities).** Show that normal input still works. Security fixes that break the feature are a common failure.
 - **Behavior test (other bugs).** One focused test of the expected behavior.
 - Follow the existing tests' style, naming, and fixtures.
