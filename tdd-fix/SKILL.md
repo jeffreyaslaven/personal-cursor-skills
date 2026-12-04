@@ -43,6 +43,7 @@ Run only the new tests, and show the command and its output. The exploit or beha
 ## 4. Fix at the root
 
 - Fix the bug at the sink with the safe API, not with a patch at one entry point. Examples: parameterized queries; argument lists instead of `shell=True`; `yaml.safe_load`; `Path.resolve()` followed by `is_relative_to(base_dir)`; `secrets` for tokens; `hmac.compare_digest` for secret comparison; the framework's own auth dependency or decorator.
+- **SSRF needs every part:** check every address the host resolves to, not the hostname text; refuse private, loopback, link-local, and reserved addresses, including numeric forms like `2130706433` and `0x7f000001`; don't follow redirects (or re-check each hop); and don't hand the fetched body back to the caller. If a part can't be done here (tests that can't resolve DNS, say), stop and ask rather than leave it out.
 - Prefer allowlists to denylists. Fail closed: on error or doubt, deny.
 - Don't reveal internals in error messages.
 - Change only the files this fix needs, with no drive-by refactors or reformatting.
